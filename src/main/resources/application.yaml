@@ -1,0 +1,3 @@
+spring:
+  application:
+    name: management_cart_service
