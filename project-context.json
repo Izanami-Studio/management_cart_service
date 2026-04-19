@@ -1,0 +1,158 @@
+{
+  "name": "management-cart-service",
+  "type": "backend",
+  "domain": "E-commerce / Shopping Cart",
+  "description": "Backend service that owns the shopping cart aggregate of an e-commerce platform. Allows customers (via other services) to create carts, add/remove/update items and compute subtotals with monetary precision. Does not own products, inventory, pricing authority, users or checkout.",
+  "architecture": {
+    "style": "Layered monolith (Controller -> Service -> Repository -> JPA Entity) on Spring Boot",
+    "layers": [
+      "controller (HTTP adapters, DTO mapping)",
+      "service (business rules, transactions, manual validation)",
+      "repository (Spring Data JPA)",
+      "entity (JPA aggregates: Cart, CartItem)",
+      "dto (request/response contracts)",
+      "exception (domain exceptions + GlobalExceptionHandler)",
+      "config (OpenAPI, RequestLoggingFilter/MDC)"
+    ],
+    "notes": "Classic anemic-ish layered design: most business rules live in CartService while Cart exposes only subtotal/findItem helpers, risking service bloat. Validation is performed imperatively in the service instead of at the DTO boundary via jakarta.validation, leading to mixed responsibilities. No hexagonal ports, so the service is tightly coupled to JPA and to caller-supplied pricing (no authoritative catalog). No versioning/locking on the aggregate root, so the Cart aggregate is not protected against concurrent writes. GlobalExceptionHandler maps a generic Exception to HTTP 500 returning the raw message (information leak). Swagger UI is exposed unconditionally regardless of profile."
+  },
+  "features": [
+    "Create an empty cart (POST /carts)",
+    "Retrieve a cart with items and computed subtotal (GET /carts/{id})",
+    "Add an item to a cart, merging quantity if productId already exists (POST /carts/{id}/items)",
+    "Update absolute quantity of an existing item, removing it when quantity <= 0 (PUT /carts/{id}/items/{productId})",
+    "Remove an item from a cart (DELETE /carts/{id}/items/{productId})",
+    "Deterministic monetary subtotal computation using BigDecimal with HALF_UP rounding to scale 2",
+    "Structured request/response logging with per-request traceId propagated via MDC and X-Trace-Id header",
+    "Self-documented API via springdoc-openapi (Swagger UI + /v3/api-docs)",
+    "Seed data loaded from data.sql on each startup for deterministic demos"
+  ],
+  "businessRules": [
+    "A cart never contains two items with the same productId; repeated adds merge quantities",
+    "On merge, request.quantity may be negative; if resulting quantity <= 0 the item is removed",
+    "When adding a brand-new product, quantity must be strictly > 0, otherwise the request is rejected with 400",
+    "PUT quantity is absolute (not a delta); quantity <= 0 removes the item",
+    "On merge, name and unitPrice of the existing item are overwritten with the values provided in the request (client is trusted for pricing)",
+    "Subtotal = sum(unitPrice * quantity) computed in BigDecimal and rounded once to scale 2 with HALF_UP; empty cart subtotal is 0.00",
+    "unitPrice must be non-null and non-negative; productId and name must be non-blank",
+    "Cart/item not found returns 404; malformed JSON returns 400 with 'Malformed JSON request'"
+  ],
+  "endpoints": [
+    {
+      "method": "POST",
+      "path": "/carts",
+      "description": "Create a new empty cart",
+      "successStatus": 201,
+      "errors": []
+    },
+    {
+      "method": "GET",
+      "path": "/carts/{id}",
+      "description": "Retrieve a cart and its computed subtotal",
+      "successStatus": 200,
+      "errors": ["404 CartNotFound"]
+    },
+    {
+      "method": "POST",
+      "path": "/carts/{id}/items",
+      "description": "Add an item or merge quantity into an existing item with the same productId",
+      "successStatus": 201,
+      "errors": ["400 InvalidCartOperation", "404 CartNotFound"]
+    },
+    {
+      "method": "PUT",
+      "path": "/carts/{id}/items/{productId}",
+      "description": "Set absolute quantity for an item; removes the item if quantity <= 0",
+      "successStatus": 200,
+      "errors": ["400 InvalidCartOperation", "404 CartNotFound", "404 ItemNotFound"]
+    },
+    {
+      "method": "DELETE",
+      "path": "/carts/{id}/items/{productId}",
+      "description": "Remove an item from the cart",
+      "successStatus": 200,
+      "errors": ["404 CartNotFound", "404 ItemNotFound"]
+    }
+  ],
+  "entities": [
+    {
+      "name": "Cart",
+      "fields": ["id:Long (generated)", "items:List<CartItem> (OneToMany, cascade=ALL, orphanRemoval=true)"],
+      "behavior": ["findItem(productId)", "subtotal() with HALF_UP scale 2"],
+      "notes": "Aggregate root. No @Version, no status, no ownership/userId, no currency, no timestamps."
+    },
+    {
+      "name": "CartItem",
+      "fields": ["productId:String (required)", "name:String (required, denormalized)", "unitPrice:BigDecimal scale=4 (required, non-negative)", "quantity:int (>0 while stored)"],
+      "behavior": ["lineTotal() = unitPrice * quantity"],
+      "notes": "Part of the Cart aggregate; cannot exist independently. No reference to an authoritative product catalog."
+    }
+  ],
+  "externalIntegrations": [
+    "not identified in codebase - service has no outbound HTTP/messaging dependencies (no product catalog, pricing, inventory, payments or event bus integration)"
+  ],
+  "technicalStack": [
+    "Java 17+ (tested on JDK 25)",
+    "Spring Boot 4 (Spring Web MVC, Spring Data JPA)",
+    "H2 in-memory database (jdbc:h2:mem:cartdb)",
+    "Maven (mvnw wrapper)",
+    "Lombok",
+    "SLF4J + Logback with MDC-based traceId",
+    "springdoc-openapi (Swagger UI / OpenAPI 3)",
+    "JUnit 5 + Mockito"
+  ],
+  "knownIssues": [
+    "Race condition on concurrent POST /carts/{id}/items for the same cart: no @Version/optimistic locking, so interleaved reads-modify-writes can lose quantity updates",
+    "Client-supplied unitPrice is trusted and overwrites the stored price on merge, allowing callers to silently change prices of items already in the cart",
+    "Validation is duplicated and scattered: manual checks in CartService.validateAddRequest instead of jakarta.validation at the DTO boundary, with inconsistent rules between add (quantity>0 for new) and update (quantity<=0 removes)",
+    "GlobalExceptionHandler catches generic Exception and returns 500 with the raw exception message, leaking internal details to API consumers",
+    "H2 in-memory DB combined with data.sql wiping and reseeding on every startup means all cart state is lost on restart and ids reset to 4 - unsuitable even for staging",
+    "Swagger UI and H2 console are exposed unconditionally on all profiles, with no authentication in front of them",
+    "No authentication/authorization: any caller can read or mutate any cart by id",
+    "Potential Integer overflow when merging quantities (existing.quantity + request.quantity) since quantity is a primitive int with no bounds check",
+    "No currency field on CartItem/Cart: aggregating prices of items in different currencies would silently produce a meaningless subtotal",
+    "traceId is set via MDC only for the request thread and is not propagated to async tasks or outbound calls"
+  ],
+  "technicalDebts": [
+    "Manual validation instead of jakarta.validation (@Valid, @NotBlank, @NotNull, @Positive, @DecimalMin) on DTOs",
+    "No @Version on Cart / no optimistic or pessimistic locking strategy",
+    "No Money value object (amount + currency); raw BigDecimal used everywhere",
+    "Denormalized product data (name, unitPrice) cached inside CartItem with no link to a ProductCatalog port, causing drift vs. catalog",
+    "No database migration tool (Flyway/Liquibase); schema is created by Hibernate ddl-auto and seeded with a destructive data.sql",
+    "No profile-based configuration: Swagger, H2 console and data.sql seeding are always on",
+    "No pagination or max-size limits on cart items (payload can grow unbounded)",
+    "No domain events (ItemAdded, CartCleared, CartCheckedOut) published, making downstream integration impossible without refactor",
+    "No Dockerfile / CI pipeline (GitHub Actions running mvn verify) configured",
+    "Hardcoded rounding mode (HALF_UP) inside Cart.subtotal() instead of an injected, configurable strategy"
+  ],
+  "codeSmells": [
+    "CartService risks becoming a god service: orchestration, validation, merge logic, removal logic and logging all live there",
+    "addItem does two different things (insert vs. merge-with-optional-decrement) in one method, increasing cyclomatic complexity and test surface",
+    "Duplicated/overlapping quantity-handling logic between CartService.addItem (merge path) and CartService.updateItemQuantity (absolute path)",
+    "Primitive obsession: productId as String, money as bare BigDecimal, quantity as int with no wrapper type or invariants",
+    "Exception handler catches generic Exception.class and returns its message, hiding real causes and leaking internals",
+    "Entities are mutable with Lombok @Setter-style access, weakening aggregate invariants (e.g. quantity can be set to <=0 in memory without going through domain logic)"
+  ],
+  "testCoverage": {
+    "level": "low",
+    "notes": "Only two test classes exist: ManagementCartServiceApplicationTests (context load smoke test) and service/CartServiceTest. No controller slice tests (@WebMvcTest), no repository tests (@DataJpaTest), no end-to-end tests (@SpringBootTest with MockMvc/TestRestTemplate), no concurrency tests, no tests for GlobalExceptionHandler, RequestLoggingFilter or OpenAPI contract. Happy-path oriented; edge cases called out in README (overflow on merge, quantity=0 on new product, decrement below zero) are not verified."
+  },
+  "observability": {
+    "logging": "SLF4J + Logback with a structured key=value pattern. RequestLoggingFilter injects traceId/method/path into MDC, emits request-in/request-out with status and durationMs, and echoes X-Trace-Id back to the caller. Log levels are used semantically (INFO for business ops, DEBUG for internals, WARN for validation/404, ERROR for unhandled).",
+    "notes": "No metrics exposed (Spring Boot Actuator / Micrometer are not configured), no health/readiness/liveness endpoints, no distributed tracing (OpenTelemetry/Zipkin) integration, traceId is not propagated to outbound calls or async executors, and there is no structured JSON logging appender for log aggregators."
+  },
+  "exerciseHooks": [
+    "Add @Version to Cart and implement optimistic-locking retry in CartService.addItem, with a concurrency test that simulates two parallel addItem calls and asserts both quantities are reflected",
+    "Replace manual validation in CartService.validateAddRequest with jakarta.validation annotations on AddItemRequest/UpdateQuantityRequest and return a structured ValidationErrorResponse aggregating field errors",
+    "Introduce a ProductCatalogPort (hexagonal) and refactor addItem so unitPrice/name are looked up authoritatively instead of taken from the request, removing the client-trusted pricing vulnerability",
+    "Introduce a Money value object (amount + ISO 4217 currency) on CartItem and reject adding items whose currency differs from the cart's current currency",
+    "Extract a DiscountService and add per-cart/per-item discounts (percentage or fixed, coupon codes), exposing a total field on CartResponse computed as subtotal - discounts",
+    "Make the subtotal rounding strategy configurable via application.yaml and inject it into Cart/CartService, with tests proving different modes produce different results on a crafted input",
+    "Add a CartStatus enum (ACTIVE, CHECKED_OUT, ABANDONED) on Cart and reject mutations on non-ACTIVE carts, plus a scheduled job to mark stale carts ABANDONED (TTL)",
+    "Harden GlobalExceptionHandler: stop catching generic Exception with raw message, return a safe problem+json payload, and log the full stack with traceId",
+    "Guard against Integer.MAX_VALUE overflow in merge and against quantity=0 on a brand-new product (decide and codify the behavior), with unit tests for both edge cases",
+    "Add authentication (JWT) plus ownership checks so callers can only read/mutate their own carts; disable Swagger UI and H2 console outside the 'dev' profile",
+    "Replace H2 with PostgreSQL and introduce Flyway migrations; remove the destructive data.sql reseed and provide a proper dev-profile seeder",
+    "Publish domain events (ItemAdded, ItemRemoved, CartCleared) via ApplicationEventPublisher (or Kafka) and add Spring Boot Actuator + Micrometer metrics and OpenTelemetry tracing that reuses the existing MDC traceId"
+  ]
+}
